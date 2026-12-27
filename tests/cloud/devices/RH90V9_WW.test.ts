@@ -1,8 +1,9 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import DUT from '@/cloud/devices/RH90V9_WW'
+import AABBDevice from '@/cloud/devices/aabb_device'
 import type { Metadata } from '@/cloud/thinq'
-import { MockHAConnection, MockThinq2Device, buf } from '@/tests/helpers/mocks'
+import { MockHAConnection, MockThinq2Device, buf, hex } from '@/tests/helpers/mocks'
 
 const DEVICE_ID = 'test-id'
 
@@ -43,48 +44,95 @@ describe('RH90V9_WW', () => {
         'AA3C30EC0019030300030013000003030000000008080000000200000073000019000000000000000000000000000000080000000300000073000CBB',
     )
 
-    test('decodes the knob, Delay End, a start, a pause and power off', () => {
+    function makeDevice() {
         const ha = new MockHAConnection()
         const thinq = new MockThinq2Device(DEVICE_ID, meta)
-        new DUT(ha.asConnection(), thinq, meta)
+        const dev = new DUT(ha.asConnection(), thinq, meta)
         const props = () => ha.devices[DEVICE_ID].properties
+        const sent = () => thinq.outbox.map((frame) => AABBDevice.unframe(frame)!)
+        return { ha, thinq, dev, props, sent }
+    }
+
+    test('decodes the knob, Delay End, a start, a pause and power off', () => {
+        const { thinq, props } = makeDevice()
 
         thinq.emit('data', EB_READY)
-        assert.deepEqual([props().power, props().status, props().course], ['ON', 'Standby', 'None'])
+        assert.deepEqual([props().power, props().run_state, props().cycle], ['ON', 'Initial', 'None'])
 
         thinq.emit('data', SPORTS_WEAR)
         assert.deepEqual(
-            [props().course, props().dry_level, props().eco_hybrid, props().remaining_time],
-            ['Sports Wear', 'Not selected', 'Eco', 50],
+            [props().cycle, props().dry_level, props().eco_hybrid, props().remaining_time],
+            ['Sports Wear', 'None', 'Energy', 50],
         )
-        thinq.emit('data', DOWNLOADED_SHOES)
-        assert.deepEqual([props().course, props().remaining_time], ['Shoes/Fabric Doll', 180])
         thinq.emit('data', COTTON_PLUS)
         assert.deepEqual(
-            [props().course, props().dry_level, props().eco_hybrid, props().remaining_time],
-            ['Cotton+', 'Cupboard', 'Eco', 165],
+            [props().cycle, props().dry_level, props().eco_hybrid, props().remaining_time],
+            ['Eco (Cotton+)', 'Cupboard Dry', 'Energy', 165],
         )
-
         thinq.emit('data', TUB_CLEAN)
-        assert.deepEqual(
-            [props().course, props().dry_level, props().eco_hybrid, props().remaining_time],
-            ['Tub Clean', 'Not selected', 'Turbo', 180],
-        )
+        assert.deepEqual([props().cycle, props().eco_hybrid, props().remaining_time], ['Drum Care', 'Time', 180])
+
+        // the always-on option bit 0x08 must not leak into any entity
+        for (const name of ['anti_crease', 'child_lock', 'damp_dry_beep', 'hand_iron'])
+            assert.equal(props()[name], 'OFF', name)
 
         thinq.emit('data', DELAY_END_ON)
-        assert.deepEqual([props().delay, props().reserve_time], ['ON', 180])
-        assert.equal(props().anti_crease, 'OFF')
+        assert.equal(props().run_state, 'Initial') // armed, not started
 
         thinq.emit('data', START)
         assert.deepEqual(
-            [props().status, props().phase, props().remaining_time, props().initial_time, props().delay],
-            ['Drying', 'Drying', 180, 180, 'OFF'],
+            [props().run_state, props().process_state, props().remaining_time, props().initial_time],
+            ['Running', 'Dry', 180, 180],
         )
         thinq.emit('data', PAUSE)
-        assert.deepEqual([props().status, props().phase], ['Paused', 'Drying'])
-        assert.equal(props().error, 'OFF')
+        assert.deepEqual([props().run_state, props().error], ['Paused', 'OFF'])
 
         thinq.emit('data', POWER_OFF)
-        assert.deepEqual([props().power, props().status, props().course], ['OFF', 'Off', 'None'])
+        assert.deepEqual([props().power, props().run_state, props().cycle], ['OFF', 'Off', 'None'])
+    })
+
+    test('reports the downloaded cycle only while it is in use', () => {
+        const { thinq, props } = makeDevice()
+        thinq.emit('data', SPORTS_WEAR)
+        assert.equal(props().downloaded_cycle_id, '')
+        thinq.emit('data', DOWNLOADED_SHOES)
+        assert.equal(props().downloaded_cycle_id, '0x73 (Shoes / Fabric Doll)')
+        thinq.emit('data', COTTON_PLUS)
+        assert.equal(props().downloaded_cycle_id, '')
+    })
+
+    test('power on is preceded by a wake using the stored downloaded cycle', (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] })
+        const { thinq, dev, sent } = makeDevice()
+        thinq.emit('data', POWER_OFF)
+        dev.setProperty('power', 'ON')
+        assert.equal(sent().length, 1)
+        assert.deepEqual([sent()[0][1], sent()[0][15]], [0x25, 0x73])
+        t.mock.timers.tick(500)
+        assert.equal(hex(sent()[1]), 'F02A0100')
+    })
+
+    test('start takes a JSON payload, falling back to the reported settings', () => {
+        const { thinq, dev, sent } = makeDevice()
+        thinq.emit('data', COTTON_PLUS)
+        dev.setProperty('start', '')
+        dev.setProperty('start', '{"cycle":"Mixed Fabric","eco_hybrid":"Time","reservation":"3h","anti_crease":true}')
+        dev.setProperty('start', '{"anti_crease":"false"}')
+        assert.deepEqual(sent().map(hex), [
+            'F0261903010000000000000003000000',
+            'F0260603030000000300000203000000',
+            'F0261903010000000000000003000000',
+        ])
+    })
+
+    test('polls on start and stops when dropped', (t) => {
+        t.mock.timers.enable({ apis: ['setInterval'] })
+        const { dev, sent } = makeDevice()
+        dev.start()
+        t.mock.timers.tick(5 * 60 * 1000)
+        assert.equal(sent().length, 2)
+        dev.drop()
+        t.mock.timers.tick(5 * 60 * 1000)
+        assert.equal(sent().length, 2)
     })
 })
