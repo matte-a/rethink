@@ -12,7 +12,6 @@ import { COURSES, SPINS, TEMPERATURES } from './washer_common'
 const TEMPERATURE_OPTIONS = ['Cold', '20 °C', '30 °C', '40 °C', '60 °C', '95 °C']
 const SPIN_OPTIONS = ['No spin', '400 rpm', '800 rpm', '1000 rpm', '1200 rpm', '1400 rpm']
 
-const STATUS_PAUSED = 2
 const NOT_SELECTED = 0
 const SOIL_NORMAL = 3
 const RINSE_NORMAL = 1
@@ -25,13 +24,10 @@ const SETTINGS: Record<Setting, { table: Enum<string>; options: string[] }> = {
     spin: { table: SPINS, options: SPIN_OPTIONS },
 }
 
-const isSetting = (prop: string): prop is Setting => Object.keys(SETTINGS).includes(prop)
-
 export default class Device extends Base {
-    // F026 configures and starts in one go, so choices are held here until Start is pressed.
+    // F026 configures and starts in one go, so choices are held here until Run programme is pressed.
     private pending = new Map<Setting, number>()
     private reported: Record<Setting, number> = { course: 0, temp: 0, spin: 0 }
-    private paused = false
 
     constructor(HA: Connection, thinq: Thinq2Device, meta: Metadata) {
         super(HA, thinq, meta)
@@ -44,32 +40,40 @@ export default class Device extends Base {
             components: {
                 ...config.components,
                 ...allowExtendedType({
-                    course_select: {
+                    set_course: {
                         platform: 'select',
-                        unique_id: '$deviceid-course-select',
-                        state_topic: '$this/course_set',
-                        command_topic: '$this/course/set',
-                        name: 'Course select',
+                        unique_id: '$deviceid-set_course',
+                        state_topic: '$this/set_course',
+                        command_topic: '$this/set_course/set',
+                        name: 'Set course',
                         icon: 'mdi:pin-outline',
                         options: SETTINGS.course.options,
                     },
-                    temp_select: {
+                    set_temp: {
                         platform: 'select',
-                        unique_id: '$deviceid-temp-select',
-                        state_topic: '$this/temp_set',
-                        command_topic: '$this/temp/set',
-                        name: 'Temperature select',
+                        unique_id: '$deviceid-set_temp',
+                        state_topic: '$this/set_temp',
+                        command_topic: '$this/set_temp/set',
+                        name: 'Set temperature',
                         icon: 'mdi:thermometer',
                         options: SETTINGS.temp.options,
                     },
-                    spin_select: {
+                    set_spin: {
                         platform: 'select',
-                        unique_id: '$deviceid-spin-select',
-                        state_topic: '$this/spin_set',
-                        command_topic: '$this/spin/set',
-                        name: 'Spin select',
+                        unique_id: '$deviceid-set_spin',
+                        state_topic: '$this/set_spin',
+                        command_topic: '$this/set_spin/set',
+                        name: 'Set spin',
                         icon: 'mdi:autorenew',
                         options: SETTINGS.spin.options,
+                    },
+                    run_programme: {
+                        platform: 'button',
+                        unique_id: '$deviceid-run_programme',
+                        command_topic: '$this/run_programme/set',
+                        payload_press: '',
+                        name: 'Run programme',
+                        icon: 'mdi:play-circle',
                     },
                 }),
             },
@@ -78,27 +82,25 @@ export default class Device extends Base {
 
     processStatus(buf: Buffer) {
         super.processStatus(buf)
-        this.paused = buf[2] === STATUS_PAUSED
         this.reported = { course: buf[7], spin: buf[10], temp: buf[11] }
         this.publishSettings()
     }
 
     setProperty(prop: string, mqttValue: string) {
-        if (isSetting(prop)) {
-            const { table, options } = SETTINGS[prop]
+        const name = (Object.keys(SETTINGS) as Setting[]).find((name) => prop === `set_${name}`)
+        if (name) {
+            const { table, options } = SETTINGS[name]
             const code = options.includes(mqttValue) ? table.unmap(mqttValue) : undefined
             if (code === undefined) {
                 this.log('ignoring unsupported value', prop, mqttValue)
                 return
             }
-            this.pending.set(prop, code)
+            this.pending.set(name, code)
             this.publishSettings()
             return
         }
 
-        // With nothing chosen, or to resume a paused wash, the plain start of the base class is right:
-        // it keeps whatever is set on the panel.
-        if (prop === 'start' && this.pending.size > 0 && !this.paused) {
+        if (prop === 'run_programme') {
             this.send(this.programmeCommand())
             this.pending.clear() // the appliance is the authority again
             this.publishSettings()
@@ -123,7 +125,7 @@ export default class Device extends Base {
             const { table, options } = SETTINGS[name]
             const label = table.map(this.setting(name))
             // HA rejects a state which isn't among the options
-            this.publishProperty(`${name}_set`, label !== undefined && options.includes(label) ? label : undefined)
+            this.publishProperty(`set_${name}`, label !== undefined && options.includes(label) ? label : undefined)
         }
     }
 
