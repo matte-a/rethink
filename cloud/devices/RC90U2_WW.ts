@@ -297,8 +297,14 @@ export default class Device extends AABBDevice {
 
     private processStatus(status: Buffer) {
         if (status[1] !== RECORD_LEN_MARKER) return // reject layout drift
-        const rec = status.subarray(2)
+        this.processRecord(status.subarray(2))
+    }
 
+    protected statusLabel(rec: Buffer): string | undefined {
+        return STATES.map(rec[STATE_OFFSET])
+    }
+
+    protected processRecord(rec: Buffer) {
         const state = rec[STATE_OFFSET]
         const isOff = state === STATE_OFF
         const isActive = state === STATES.unmap('Drying') || state === STATES.unmap('Paused')
@@ -309,7 +315,7 @@ export default class Device extends AABBDevice {
         this.publishProperty('power', isOff ? 'OFF' : 'ON')
         this.publishProperty('error_message', ERRORS.map(error)) // publish message before set error state
         this.publishProperty('error', error ? 'ON' : 'OFF')
-        this.publishProperty('status', STATES.map(state))
+        this.publishProperty('status', this.statusLabel(rec))
         // the sub-phase byte keeps a stale value while idle, so it is only meaningful during a cycle
         this.publishProperty('phase', isActive ? PHASES.map(rec[PROCESS_OFFSET]) : undefined)
         this.publishProperty(
