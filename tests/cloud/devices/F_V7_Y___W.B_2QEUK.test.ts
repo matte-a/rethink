@@ -70,6 +70,19 @@ describe(MODEL_ID, () => {
         assert.deepEqual(sent(), ['F0261B030000010000000000030000000000'])
     })
 
+    test('delayed end applies to the next programme only', () => {
+        const { dev, props, sent } = makeDevice()
+        dev.setProperty('set_course', 'Mix')
+        dev.setProperty('set_temp', '40 °C')
+        dev.setProperty('set_spin', '1200 rpm')
+        dev.setProperty('set_delay_end', '3')
+        dev.setProperty('set_delay_end', '2') // 3 to 19 hours
+        assert.equal(props().set_delay_end, 3)
+        dev.setProperty('run_programme', '')
+        assert.deepEqual(sent(), ['F02607030904010003000000030000000000'])
+        assert.equal(props().set_delay_end, 0)
+    })
+
     test('start leaves the choices alone and runs what the panel says', () => {
         const { dev, sent } = makeDevice()
         dev.setProperty('set_temp', '30 °C')

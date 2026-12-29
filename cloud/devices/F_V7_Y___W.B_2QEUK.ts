@@ -6,7 +6,7 @@ import { Enum } from '@/util/enum'
 import Base from './F_V8_Y___W.B_2QEUK'
 import { COURSES, SPINS, TEMPERATURES } from './washer_common'
 
-// LG F4WV508S2E: F_V8_Y___W.B_2QEUK's records, plus course, temperature and spin selection from HA.
+// LG F4WV508S2E: F_V8_Y___W.B_2QEUK's records, plus course, temperature, spin and delayed end selection from HA.
 
 // Only the settings this washer offers.
 const TEMPERATURE_OPTIONS = ['Cold', '20 °C', '30 °C', '40 °C', '60 °C', '95 °C']
@@ -28,6 +28,7 @@ export default class Device extends Base {
     // F026 configures and starts in one go, so choices are held here until Run programme is pressed.
     private pending = new Map<Setting, number>()
     private reported: Record<Setting, number> = { course: 0, temp: 0, spin: 0 }
+    private delayEnd = 0
 
     constructor(HA: Connection, thinq: Thinq2Device, meta: Metadata) {
         super(HA, thinq, meta)
@@ -67,6 +68,19 @@ export default class Device extends Base {
                         icon: 'mdi:autorenew',
                         options: SETTINGS.spin.options,
                     },
+                    set_delay_end: {
+                        platform: 'number',
+                        unique_id: '$deviceid-set_delay_end',
+                        state_topic: '$this/set_delay_end',
+                        command_topic: '$this/set_delay_end/set',
+                        name: 'Set delayed end',
+                        icon: 'mdi:timer-sand',
+                        unit_of_measurement: 'h',
+                        // 0 is off; 3..19 as on Y_V8_Y___W.B32QEUK
+                        min: 0,
+                        max: 19,
+                        step: 1,
+                    },
                     run_programme: {
                         platform: 'button',
                         unique_id: '$deviceid-run_programme',
@@ -100,9 +114,19 @@ export default class Device extends Base {
             return
         }
 
+        if (prop === 'set_delay_end') {
+            const hours = Number(mqttValue)
+            if (hours === 0 || (Number.isInteger(hours) && hours >= 3 && hours <= 19)) this.delayEnd = hours
+            // HA shows the number it was given: drop the cache so that an unsupported one is corrected
+            this.publishCache.delete(prop)
+            this.publishSettings()
+            return
+        }
+
         if (prop === 'run_programme') {
             this.send(this.programmeCommand())
             this.pending.clear() // the appliance is the authority again
+            this.delayEnd = 0
             this.publishSettings()
             return
         }
@@ -127,6 +151,7 @@ export default class Device extends Base {
             // HA rejects a state which isn't among the options
             this.publishProperty(`set_${name}`, label !== undefined && options.includes(label) ? label : undefined)
         }
+        this.publishProperty('set_delay_end', this.delayEnd)
     }
 
     private programmeCommand(): Buffer {
@@ -138,6 +163,7 @@ export default class Device extends Base {
         inner[4] = this.setting('spin')
         inner[5] = this.setting('temp')
         inner[6] = RINSE_NORMAL
+        inner[8] = this.delayEnd
         inner[12] = 0x03 // start
         return inner
     }
