@@ -164,6 +164,45 @@ describe('RH90V9_WW', () => {
         assert.deepEqual(sent(), [])
     })
 
+    // Captured after a remote power on: Standby, no course, Remote start set.
+    const REMOTE_POWER_ON = buf('AA2130EB00190100000000000000000000000000081B000000000000006B00DBBB')
+
+    test('after a remote power on, a chosen course can be run', () => {
+        const { thinq, dev, props, sent } = makeDevice()
+        const settings = () => [props().set_course, props().set_dry_level, props().set_eco_hybrid]
+        thinq.emit('data', REMOTE_POWER_ON)
+        assert.deepEqual([props().status, props().course, props().remote_start], ['Standby', 'None', 'ON'])
+        assert.deepEqual(settings(), ['None', 'None', 'None'])
+        dev.setProperty('run_programme', '')
+        assert.deepEqual(sent(), [], 'nothing to run yet')
+
+        dev.setProperty('set_course', 'Sports Wear')
+        assert.deepEqual(settings(), ['Sports Wear', 'Not selected', 'Eco'])
+        assert.deepEqual(sent(), [], 'choosing does not start anything')
+        dev.setProperty('run_programme', '')
+        // the dryer accepted exactly this command
+        assert.deepEqual(sent(), ['F0260800010000000000000003000000'])
+        assert.deepEqual(settings(), ['None', 'None', 'None'])
+    })
+
+    test('the choices are completed with the reported settings, or the defaults of another course', () => {
+        const { thinq, dev, props, sent } = makeDevice()
+        thinq.emit('data', COTTON_PLUS)
+        dev.setProperty('set_dry_level', 'Iron')
+        dev.setProperty('run_programme', '')
+        dev.setProperty('set_course', 'Mixed Fabric')
+        dev.setProperty('run_programme', '')
+        dev.setProperty('set_course', 'Duvet')
+        dev.setProperty('set_dry_level', 'Extra') // not offered by Duvet
+        assert.equal(props().set_dry_level, 'Not selected')
+        dev.setProperty('run_programme', '')
+        assert.deepEqual(sent(), [
+            'F0261901010000000000000003000000',
+            'F0260603030000000000000003000000',
+            'F0260400030000000000000003000000',
+        ])
+    })
+
     test('polls until dropped', (t) => {
         t.mock.timers.enable({ apis: ['setInterval'] })
         const { dev, sent } = makeDevice()

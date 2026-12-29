@@ -88,11 +88,47 @@ const COURSE_SETTINGS: Record<number, { dryLevels: number[]; ecoHybrids: number[
     0x19: { dryLevels: [3, 1, 4], ecoHybrids: [1, 3] }, // Cotton+
 }
 
+type Setting = 'course' | 'dry_level' | 'eco_hybrid'
+
+const SETTINGS: Record<Setting, { table: Enum<string>; options: string[] }> = {
+    // Downloaded courses are left out: starting one from here has not been confirmed.
+    course: { table: COURSES, options: Object.keys(COURSE_SETTINGS).map((code) => COURSES.map(Number(code))!) },
+    dry_level: { table: DRY_LEVELS, options: DRY_LEVELS.options },
+    eco_hybrid: { table: ECO_HYBRID, options: ECO_HYBRID.options },
+}
+const SETTING_NAMES = Object.keys(SETTINGS) as Setting[]
+
 const MINUTE_MS = 60000
 
 const minutes = (rec: Buffer, hourOffset: number, minOffset: number) => rec[hourOffset] * 60 + rec[minOffset]
 const delayMinutes = (rec: Buffer) =>
     rec[STATE_OFFSET] === STATE_RUNNING ? minutes(rec, DELAY_HOUR_OFFSET, DELAY_MIN_OFFSET) : 0
+
+type Programme = { course: number; dryLevel: number; ecoHybrid: number }
+
+// Settings the course does not offer fall back to its defaults, as when turning the knob.
+function withCourseDefaults(course: number, dryLevel?: number, ecoHybrid?: number): Programme | undefined {
+    const settings = COURSE_SETTINGS[course]
+    if (!settings) return
+    return {
+        course,
+        dryLevel: settings.dryLevels.find((code) => code === dryLevel) ?? settings.dryLevels[0],
+        ecoHybrid: settings.ecoHybrids.find((code) => code === ecoHybrid) ?? settings.ecoHybrids[0],
+    }
+}
+
+function startPacket({ course, dryLevel, ecoHybrid }: Programme, antiCrease: boolean, reserveHours = 0): Buffer {
+    const command = Buffer.alloc(16)
+    command[0] = 0xf0
+    command[1] = 0x26
+    command[2] = course
+    command[3] = dryLevel
+    command[4] = ecoHybrid
+    command[8] = reserveHours
+    command[11] = antiCrease ? OPT1_ANTI_CREASE : 0
+    command[12] = 0x03 // start
+    return command
+}
 
 export default class Device extends RC90U2_WW {
     private storedCourse = 0
@@ -101,6 +137,8 @@ export default class Device extends RC90U2_WW {
     private wakeTimer: ReturnType<typeof setTimeout> | undefined
     // The last settings the dryer reported, used for whatever a start command leaves out
     private last = { course: 0, dryLevel: 0, ecoHybrid: 0, antiCrease: false }
+    // Choices made in HA, held until Run programme is pressed
+    private pending = new Map<Setting, number>()
 
     constructor(HA: Connection, thinq: Thinq2Device, meta: Metadata) {
         super(HA, thinq, meta)
@@ -136,6 +174,43 @@ export default class Device extends RC90U2_WW {
                         payload_press: '',
                         name: 'Start',
                         icon: 'mdi:play-circle-outline',
+                    },
+                    // After a remote power on the dryer has no course selected, so there is nothing for Start to run:
+                    // these choose one, and Run programme starts it.
+                    set_course: {
+                        platform: 'select',
+                        unique_id: '$deviceid-set_course',
+                        state_topic: '$this/set_course',
+                        command_topic: '$this/set_course/set',
+                        name: 'Set course',
+                        icon: 'mdi:pin-outline',
+                        options: SETTINGS.course.options,
+                    },
+                    set_dry_level: {
+                        platform: 'select',
+                        unique_id: '$deviceid-set_dry_level',
+                        state_topic: '$this/set_dry_level',
+                        command_topic: '$this/set_dry_level/set',
+                        name: 'Set dry level',
+                        icon: 'mdi:water-percent',
+                        options: SETTINGS.dry_level.options,
+                    },
+                    set_eco_hybrid: {
+                        platform: 'select',
+                        unique_id: '$deviceid-set_eco_hybrid',
+                        state_topic: '$this/set_eco_hybrid',
+                        command_topic: '$this/set_eco_hybrid/set',
+                        name: 'Set Eco Hybrid',
+                        icon: 'mdi:leaf',
+                        options: SETTINGS.eco_hybrid.options,
+                    },
+                    run_programme: {
+                        platform: 'button',
+                        unique_id: '$deviceid-run_programme',
+                        command_topic: '$this/run_programme/set',
+                        payload_press: '',
+                        name: 'Run programme',
+                        icon: 'mdi:play-circle',
                     },
                     pause: {
                         platform: 'button',
@@ -234,6 +309,26 @@ export default class Device extends RC90U2_WW {
         this.publishProperty('remote_start', rec[OPTION2_OFFSET] & OPT2_REMOTE_START ? 'ON' : 'OFF')
         this.publishProperty('run_completed', rec[STATE_OFFSET] === STATE_END ? 'ON' : 'OFF')
         this.publishTiming(rec)
+        this.publishSettings()
+    }
+
+    /** What Run programme would start: the choices made in HA, completed with what the dryer last reported. */
+    private programme() {
+        const course = this.pending.get('course') ?? this.last.course
+        // Another course starts from its own defaults, as when turning the knob
+        const reported = course === this.last.course ? this.last : undefined
+        return withCourseDefaults(
+            course,
+            this.pending.get('dry_level') ?? reported?.dryLevel,
+            this.pending.get('eco_hybrid') ?? reported?.ecoHybrid,
+        )
+    }
+
+    private publishSettings() {
+        const programme = this.programme()
+        this.publishProperty('set_course', programme && COURSES.map(programme.course))
+        this.publishProperty('set_dry_level', programme && DRY_LEVELS.map(programme.dryLevel))
+        this.publishProperty('set_eco_hybrid', programme && ECO_HYBRID.map(programme.ecoHybrid))
     }
 
     private publishTiming(rec: Buffer) {
@@ -270,7 +365,28 @@ export default class Device extends RC90U2_WW {
     }
 
     setProperty(prop: string, mqttValue: string) {
-        if (prop === 'power') {
+        const setting = SETTING_NAMES.find((name) => prop === `set_${name}`)
+        if (setting) {
+            const { table, options } = SETTINGS[setting]
+            const code = options.includes(mqttValue) ? table.unmap(mqttValue) : undefined
+            if (code === undefined) {
+                this.log('ignoring unsupported value', prop, mqttValue)
+                return
+            }
+            this.pending.set(setting, code)
+            // HA shows the choice it made: drop the cache so that one the course does not offer is corrected
+            this.publishCache.delete(prop)
+            this.publishSettings()
+        } else if (prop === 'run_programme') {
+            const programme = this.programme()
+            if (!programme) {
+                this.log('run_programme ignored, no course chosen')
+                return
+            }
+            this.send(startPacket(programme, this.last.antiCrease))
+            this.pending.clear() // the appliance is the authority again
+            this.publishSettings()
+        } else if (prop === 'power') {
             if (mqttValue === 'ON') this.powerOn()
             else if (mqttValue === 'OFF') this.send(CMD_POWER_OFF)
         } else if (prop === 'pause') {
@@ -342,24 +458,11 @@ export default class Device extends RC90U2_WW {
             }
         }
 
-        const settings = COURSE_SETTINGS[course]
-        if (!settings) {
+        const programme = withCourseDefaults(course, dryLevel, ecoHybrid)
+        if (!programme) {
             this.log('start ignored, no course that can be started', course)
             return
         }
-        // Settings the course does not offer fall back to its defaults, as when turning the knob
-        if (!settings.dryLevels.includes(dryLevel)) dryLevel = settings.dryLevels[0]
-        if (!settings.ecoHybrids.includes(ecoHybrid)) ecoHybrid = settings.ecoHybrids[0]
-
-        const command = Buffer.alloc(16)
-        command[0] = 0xf0
-        command[1] = 0x26
-        command[2] = course
-        command[3] = dryLevel
-        command[4] = ecoHybrid
-        command[8] = reserveHours
-        command[11] = antiCrease ? OPT1_ANTI_CREASE : 0
-        command[12] = 0x03 // start
-        return command
+        return startPacket(programme, antiCrease, reserveHours)
     }
 }
