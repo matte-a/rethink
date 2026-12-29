@@ -115,14 +115,16 @@ describe('RH90V9_WW', () => {
     test('a running delayed end reads as Delayed', (t) => {
         t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-01-01T10:00:00Z') })
         const { thinq, props } = makeDevice()
-        // Synthetic: START with 4:30 left on the delay
-        const record = Buffer.from(AABBDevice.unframe(START)!)
-        record[31 + 10] = 4
-        record[31 + 11] = 30
-        thinq.emit('data', AABBDevice.frame(record))
+        // Quick Dry (0:30) run from HA with a delayed end of 3 h
+        thinq.emit(
+            'data',
+            buf(
+                'AA3C30EC00190100000000000000000000000000081B000000000000006B00001902001E001E090000030203000300011B000000010000006B00C8BB',
+            ),
+        )
         assert.deepEqual(
             [props().status, props().cycle_start_time, props().cycle_end_time],
-            ['Delayed', '2026-01-01T11:30:00.000Z', '2026-01-01T14:30:00.000Z'],
+            ['Delayed', '2026-01-01T12:30:00.000Z', '2026-01-01T13:00:00.000Z'],
         )
     })
 
@@ -203,6 +205,30 @@ describe('RH90V9_WW', () => {
             'F0260603030000000000000003000000',
             'F0260400030000000000000003000000',
         ])
+    })
+
+    test('start resumes a paused cycle instead of beginning it anew', () => {
+        const { thinq, dev, props, sent } = makeDevice()
+        // Quick Dry paused with 28 of 30 minutes left, then resumed by the packet below
+        thinq.emit(
+            'data',
+            buf(
+                'AA3C30EC001903001C001E090000030200000000081B600003020000006B00001903001C001E090000030200000000081B000003020000006B0005BB',
+            ),
+        )
+        assert.deepEqual([props().status, props().remaining_time], ['Paused', 28])
+        dev.setProperty('start', '')
+        assert.deepEqual(sent(), ['F0260900030000000000000001000000'])
+
+        thinq.emit(
+            'data',
+            buf(
+                'AA3C30EC001903001C001E090000030200000000081B000003020000006B00001902001C001E0900000302000000000019500003030000006B0063BB',
+            ),
+        )
+        assert.deepEqual([props().status, props().remaining_time], ['Drying', 28])
+        dev.setProperty('start', '')
+        assert.equal(sent()[1], 'F0260900030000000000000003000000')
     })
 
     test('polls until dropped', (t) => {

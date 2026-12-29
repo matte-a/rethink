@@ -38,6 +38,7 @@ const OPT2_REMOTE_START = 0x01
 
 const STATE_OFF = 0
 const STATE_RUNNING = 2
+const STATE_PAUSED = 3
 const STATE_END = 4
 
 // The dryer reports nothing on connect, and may stay quiet for long, so ask for its state periodically.
@@ -48,6 +49,11 @@ const CMD_POWER_ON = Buffer.from('F02A0100', 'hex')
 const CMD_POWER_OFF = Buffer.from('F024010100', 'hex')
 const CMD_PAUSE = Buffer.from('F024040100', 'hex')
 const WAKE_DELAY_MS = 500
+
+// The verb of the F026 packet. Starting a paused dryer begins the cycle anew, and it rejects the washers'
+// F024050100, so a resume needs its own.
+const VERB_START = 0x03
+const VERB_RESUME = 0x01
 
 // Defaults of the downloaded courses (modelJson SmartCourse): base course, dry level, Eco Hybrid, minutes
 const DOWNLOADED_DEFAULTS: Record<number, [number, number, number, number]> = {
@@ -117,7 +123,12 @@ function withCourseDefaults(course: number, dryLevel?: number, ecoHybrid?: numbe
     }
 }
 
-function startPacket({ course, dryLevel, ecoHybrid }: Programme, antiCrease: boolean, reserveHours = 0): Buffer {
+function programmePacket(
+    verb: number,
+    { course, dryLevel, ecoHybrid }: Programme,
+    antiCrease: boolean,
+    reserveHours = 0,
+): Buffer {
     const command = Buffer.alloc(16)
     command[0] = 0xf0
     command[1] = 0x26
@@ -126,7 +137,7 @@ function startPacket({ course, dryLevel, ecoHybrid }: Programme, antiCrease: boo
     command[4] = ecoHybrid
     command[8] = reserveHours
     command[11] = antiCrease ? OPT1_ANTI_CREASE : 0
-    command[12] = 0x03 // start
+    command[12] = verb
     return command
 }
 
@@ -137,6 +148,8 @@ export default class Device extends RC90U2_WW {
     private wakeTimer: ReturnType<typeof setTimeout> | undefined
     // The last settings the dryer reported, used for whatever a start command leaves out
     private last = { course: 0, dryLevel: 0, ecoHybrid: 0, antiCrease: false }
+    // The programme of a paused cycle
+    private paused: Programme | undefined
     // Choices made in HA, held until Run programme is pressed
     private pending = new Map<Setting, number>()
     private delayEnd = 0
@@ -164,7 +177,7 @@ export default class Device extends RC90U2_WW {
                         name: 'Power',
                         icon: 'mdi:tumble-dryer',
                     },
-                    // Starts the course the dryer last reported
+                    // Starts the course the dryer last reported, or resumes a paused cycle
                     start: {
                         platform: 'button',
                         unique_id: '$deviceid-start',
@@ -308,6 +321,14 @@ export default class Device extends RC90U2_WW {
         super.processRecord(rec)
 
         if (rec[STORED_COURSE_OFFSET]) this.storedCourse = rec[STORED_COURSE_OFFSET]
+        this.paused =
+            rec[STATE_OFFSET] === STATE_PAUSED
+                ? {
+                      course: rec[COURSE_OFFSET],
+                      dryLevel: rec[DRY_LEVEL_OFFSET],
+                      ecoHybrid: rec[ECO_HYBRID_OFFSET],
+                  }
+                : undefined
         if (rec[COURSE_OFFSET] > 1) {
             this.last = {
                 course: rec[COURSE_OFFSET],
@@ -400,7 +421,7 @@ export default class Device extends RC90U2_WW {
                 this.log('run_programme ignored, no course chosen')
                 return
             }
-            this.send(startPacket(programme, this.last.antiCrease, this.delayEnd))
+            this.send(programmePacket(VERB_START, programme, this.last.antiCrease, this.delayEnd))
             this.pending.clear() // the appliance is the authority again
             this.delayEnd = 0
             this.publishSettings()
@@ -414,8 +435,12 @@ export default class Device extends RC90U2_WW {
             this.publishProperty('anti_crease', mqttValue)
         } else if (prop === 'start') {
             const { course, dryLevel, ecoHybrid, antiCrease } = this.last
+            if (this.paused) {
+                this.send(programmePacket(VERB_RESUME, this.paused, antiCrease))
+                return
+            }
             const programme = withCourseDefaults(course, dryLevel, ecoHybrid)
-            if (programme) this.send(startPacket(programme, antiCrease))
+            if (programme) this.send(programmePacket(VERB_START, programme, antiCrease))
             else this.log('start ignored, no course that can be started', course)
         }
     }
