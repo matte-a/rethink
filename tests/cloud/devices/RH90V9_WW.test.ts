@@ -136,31 +136,33 @@ describe('RH90V9_WW', () => {
         assert.equal(sent()[1], 'F02A0100')
     })
 
-    test('start takes a JSON programme, the rest stays as reported', () => {
+    test('start runs what the dryer reported, and nothing when no course is known', () => {
         const { thinq, dev, sent } = makeDevice()
-        thinq.emit('data', COTTON_PLUS)
         dev.setProperty('start', '')
-        dev.setProperty('start', '{"course":"Mixed Fabric","eco_hybrid":"Turbo","reserve_hours":3,"anti_crease":true}')
-        dev.setProperty('start', '{"course":"Duvet"}') // no dry level, Turbo only
-        assert.deepEqual(sent(), [
-            'F0261903010000000000000003000000',
-            'F0260603030000000300000203000000',
-            'F0260400030000000000000003000000',
-        ])
+        assert.deepEqual(sent(), [])
+        thinq.emit('data', COTTON_PLUS)
+        dev.setProperty('set_course', 'Duvet') // only for Run programme
+        dev.setProperty('start', '')
+        assert.deepEqual(sent(), ['F0261903010000000000000003000000'])
     })
 
-    test('a start that cannot be honoured is not sent', () => {
-        const { thinq, dev, sent } = makeDevice()
-        dev.setProperty('start', '') // no course known yet
-        thinq.emit('data', COTTON_PLUS)
-        for (const json of [
-            '{"course":"Unknown"}',
-            '{"cycle":"Cotton"}',
-            '{"dry_level":"Cupboard Dry"}',
-            '{"reserve_hours":2}',
-            '{',
-        ])
-            dev.setProperty('start', json)
+    test('delayed end and anti crease apply to the next programme', () => {
+        const { dev, props, sent } = makeDevice()
+        dev.setProperty('set_course', 'Mixed Fabric')
+        dev.setProperty('anti_crease', 'ON')
+        dev.setProperty('set_delay_end', '3')
+        dev.setProperty('set_delay_end', '2') // the dryer takes 3 to 19 hours
+        assert.equal(props().set_delay_end, 3)
+        dev.setProperty('run_programme', '')
+        assert.deepEqual(sent(), ['F0260603030000000300000203000000'])
+        assert.equal(props().set_delay_end, 0)
+    })
+
+    test('unsupported choices are ignored', () => {
+        const { dev, sent } = makeDevice()
+        dev.setProperty('set_course', 'Unknown')
+        dev.setProperty('set_course', 'Baby Wear') // a downloaded course
+        dev.setProperty('run_programme', '')
         assert.deepEqual(sent(), [])
     })
 

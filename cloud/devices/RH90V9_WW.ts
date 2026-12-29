@@ -139,6 +139,7 @@ export default class Device extends RC90U2_WW {
     private last = { course: 0, dryLevel: 0, ecoHybrid: 0, antiCrease: false }
     // Choices made in HA, held until Run programme is pressed
     private pending = new Map<Setting, number>()
+    private delayEnd = 0
 
     constructor(HA: Connection, thinq: Thinq2Device, meta: Metadata) {
         super(HA, thinq, meta)
@@ -163,10 +164,7 @@ export default class Device extends RC90U2_WW {
                         name: 'Power',
                         icon: 'mdi:tumble-dryer',
                     },
-                    // An optional JSON payload sets the programme, using the labels of the entities:
-                    //   {"course":"Mixed Fabric","dry_level":"Cupboard","eco_hybrid":"Turbo",
-                    //    "reserve_hours":3,"anti_crease":false}
-                    // Anything left out stays as the dryer last reported it.
+                    // Starts the course the dryer last reported
                     start: {
                         platform: 'button',
                         unique_id: '$deviceid-start',
@@ -203,6 +201,19 @@ export default class Device extends RC90U2_WW {
                         name: 'Set Eco Hybrid',
                         icon: 'mdi:leaf',
                         options: SETTINGS.eco_hybrid.options,
+                    },
+                    set_delay_end: {
+                        platform: 'number',
+                        unique_id: '$deviceid-set_delay_end',
+                        state_topic: '$this/set_delay_end',
+                        command_topic: '$this/set_delay_end/set',
+                        name: 'Set delayed end',
+                        icon: 'mdi:timer-sand',
+                        unit_of_measurement: 'h',
+                        // 0 is off; modelJson allows 3..19
+                        min: 0,
+                        max: 19,
+                        step: 1,
                     },
                     run_programme: {
                         platform: 'button',
@@ -329,6 +340,7 @@ export default class Device extends RC90U2_WW {
         this.publishProperty('set_course', programme && COURSES.map(programme.course))
         this.publishProperty('set_dry_level', programme && DRY_LEVELS.map(programme.dryLevel))
         this.publishProperty('set_eco_hybrid', programme && ECO_HYBRID.map(programme.ecoHybrid))
+        this.publishProperty('set_delay_end', this.delayEnd)
     }
 
     private publishTiming(rec: Buffer) {
@@ -377,14 +389,20 @@ export default class Device extends RC90U2_WW {
             // HA shows the choice it made: drop the cache so that one the course does not offer is corrected
             this.publishCache.delete(prop)
             this.publishSettings()
+        } else if (prop === 'set_delay_end') {
+            const hours = Number(mqttValue)
+            if (hours === 0 || (Number.isInteger(hours) && hours >= 3 && hours <= 19)) this.delayEnd = hours
+            this.publishCache.delete(prop) // as above
+            this.publishSettings()
         } else if (prop === 'run_programme') {
             const programme = this.programme()
             if (!programme) {
                 this.log('run_programme ignored, no course chosen')
                 return
             }
-            this.send(startPacket(programme, this.last.antiCrease))
+            this.send(startPacket(programme, this.last.antiCrease, this.delayEnd))
             this.pending.clear() // the appliance is the authority again
+            this.delayEnd = 0
             this.publishSettings()
         } else if (prop === 'power') {
             if (mqttValue === 'ON') this.powerOn()
@@ -395,8 +413,10 @@ export default class Device extends RC90U2_WW {
             this.last.antiCrease = mqttValue === 'ON'
             this.publishProperty('anti_crease', mqttValue)
         } else if (prop === 'start') {
-            const command = this.startCommand(mqttValue)
-            if (command) this.send(command)
+            const { course, dryLevel, ecoHybrid, antiCrease } = this.last
+            const programme = withCourseDefaults(course, dryLevel, ecoHybrid)
+            if (programme) this.send(startPacket(programme, antiCrease))
+            else this.log('start ignored, no course that can be started', course)
         }
     }
 
@@ -423,46 +443,5 @@ export default class Device extends RC90U2_WW {
         this.send(select)
         clearTimeout(this.wakeTimer)
         this.wakeTimer = setTimeout(() => this.send(CMD_POWER_ON), WAKE_DELAY_MS)
-    }
-
-    // Returns undefined rather than starting something else than what was asked for.
-    private startCommand(json: string): Buffer | undefined {
-        let request: Record<string, unknown> = {}
-        if (json.trim()) {
-            try {
-                request = Object(JSON.parse(json))
-            } catch {
-                this.log('start ignored, invalid JSON', json)
-                return
-            }
-        }
-
-        let { course, dryLevel, ecoHybrid, antiCrease } = this.last
-        let reserveHours = 0
-        for (const [key, value] of Object.entries(request)) {
-            let code: number | undefined
-            if (key === 'course') code = course = COURSES.unmap(String(value)) ?? 0
-            else if (key === 'dry_level') code = dryLevel = DRY_LEVELS.unmap(String(value)) ?? -1
-            else if (key === 'eco_hybrid') code = ecoHybrid = ECO_HYBRID.unmap(String(value)) ?? -1
-            else if (key === 'reserve_hours') {
-                // modelJson: 3..19, 0 is off
-                const hours = Number(value)
-                code = reserveHours = hours === 0 || (Number.isInteger(hours) && hours >= 3 && hours <= 19) ? hours : -1
-            } else if (key === 'anti_crease' && typeof value === 'boolean') {
-                antiCrease = value
-                code = 0
-            }
-            if (code === undefined || code < 0) {
-                this.log('start ignored, unsupported setting', key, value)
-                return
-            }
-        }
-
-        const programme = withCourseDefaults(course, dryLevel, ecoHybrid)
-        if (!programme) {
-            this.log('start ignored, no course that can be started', course)
-            return
-        }
-        return startPacket(programme, antiCrease, reserveHours)
     }
 }
