@@ -16,6 +16,31 @@ const NOT_SELECTED = 0
 const SOIL_NORMAL = 3
 const RINSE_NORMAL = 1
 
+const STATUS_PAUSED = 2
+const STATUS_IDLE = [0, 1, 10] // Off, Standby, End
+const LOCK_REMOTE_START = 0x02
+
+// The verb of the F026 packet
+const VERB_START = 0x03
+const VERB_RESUME = 0x01
+
+type Programme = { course: number; soil: number; spin: number; temp: number; rinse: number; options: number }
+
+function programmePacket(verb: number, programme: Programme, delayEnd = 0): Buffer {
+    const inner = Buffer.alloc(18)
+    inner[0] = 0xf0
+    inner[1] = 0x26
+    inner[2] = programme.course
+    inner[3] = programme.soil
+    inner[4] = programme.spin
+    inner[5] = programme.temp
+    inner[6] = programme.rinse
+    inner[8] = delayEnd
+    inner[11] = programme.options
+    inner[12] = verb
+    return inner
+}
+
 type Setting = 'course' | 'temp' | 'spin'
 
 const SETTINGS: Record<Setting, { table: Enum<string>; options: string[] }> = {
@@ -29,6 +54,10 @@ export default class Device extends Base {
     private pending = new Map<Setting, number>()
     private reported: Record<Setting, number> = { course: 0, temp: 0, spin: 0 }
     private delayEnd = 0
+    // The programme of the cycle in progress, needed to resume it
+    private running: Programme | undefined
+    private paused = false
+    private remoteStart = false
 
     constructor(HA: Connection, thinq: Thinq2Device, meta: Metadata) {
         super(HA, thinq, meta)
@@ -99,6 +128,23 @@ export default class Device extends Base {
         super.processStatus(buf)
         this.reported = { course: buf[7], spin: buf[10], temp: buf[11] }
         this.publishSettings()
+
+        this.paused = buf[2] === STATUS_PAUSED
+        this.remoteStart = (buf[17] & LOCK_REMOTE_START) !== 0
+        if (STATUS_IDLE.includes(buf[2])) {
+            this.running = undefined
+        } else {
+            // The washer zeroes each setting once its phase is over, so keep the last value it had
+            const last = this.running?.course === buf[7] ? this.running : undefined
+            this.running = {
+                course: buf[7],
+                soil: buf[9] || (last?.soil ?? 0),
+                spin: buf[10] || (last?.spin ?? 0),
+                temp: buf[11] || (last?.temp ?? 0),
+                rinse: buf[12] || (last?.rinse ?? 0),
+                options: buf[16] || (last?.options ?? 0),
+            }
+        }
     }
 
     setProperty(prop: string, mqttValue: string) {
@@ -138,6 +184,17 @@ export default class Device extends Base {
             return
         }
 
+        // A paused washer rejects the plain start of the base class
+        if (prop === 'start' && this.paused) {
+            // With Remote start off, the resume begins the wash anew. An incomplete programme would only rinse.
+            if (!this.remoteStart || !this.running?.temp || !this.running.spin) {
+                this.log('start ignored, the cycle can only be resumed at the washer')
+                return
+            }
+            this.send(programmePacket(VERB_RESUME, this.running))
+            return
+        }
+
         super.setProperty(prop, mqttValue)
     }
 
@@ -162,16 +219,14 @@ export default class Device extends Base {
     }
 
     private programmeCommand(): Buffer {
-        const inner = Buffer.alloc(18)
-        inner[0] = 0xf0
-        inner[1] = 0x26
-        inner[2] = this.setting('course')
-        inner[3] = SOIL_NORMAL
-        inner[4] = this.setting('spin')
-        inner[5] = this.setting('temp')
-        inner[6] = RINSE_NORMAL
-        inner[8] = this.delayEnd
-        inner[12] = 0x03 // start
-        return inner
+        const programme = {
+            course: this.setting('course'),
+            soil: SOIL_NORMAL,
+            spin: this.setting('spin'),
+            temp: this.setting('temp'),
+            rinse: RINSE_NORMAL,
+            options: 0,
+        }
+        return programmePacket(VERB_START, programme, this.delayEnd)
     }
 }
