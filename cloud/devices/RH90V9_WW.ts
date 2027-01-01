@@ -221,6 +221,7 @@ export default class Device extends RC90U2_WW {
                         state_topic: '$this/set_delay_end',
                         command_topic: '$this/set_delay_end/set',
                         name: 'Set delayed end',
+                        mode: 'box', // a slider does not show its value everywhere
                         icon: 'mdi:timer-sand',
                         unit_of_measurement: 'h',
                         // 0 is off; modelJson allows 3..19
