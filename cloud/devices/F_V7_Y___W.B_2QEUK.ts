@@ -74,6 +74,7 @@ export default class Device extends Base {
                         state_topic: '$this/set_delay_end',
                         command_topic: '$this/set_delay_end/set',
                         name: 'Set delayed end',
+                        mode: 'box', // a slider does not show its value everywhere
                         icon: 'mdi:timer-sand',
                         unit_of_measurement: 'h',
                         // 0 is off; 3..19 as on Y_V8_Y___W.B32QEUK
@@ -124,6 +125,12 @@ export default class Device extends Base {
         }
 
         if (prop === 'run_programme') {
+            // The washer does not fill in the course's defaults: without a temperature and a spin it only rinses
+            const missing = (Object.keys(SETTINGS) as Setting[]).filter((name) => this.setting(name) === NOT_SELECTED)
+            if (missing.length) {
+                this.log('run_programme ignored, not selected:', ...missing)
+                return
+            }
             this.send(this.programmeCommand())
             this.pending.clear() // the appliance is the authority again
             this.delayEnd = 0
@@ -158,7 +165,7 @@ export default class Device extends Base {
         const inner = Buffer.alloc(18)
         inner[0] = 0xf0
         inner[1] = 0x26
-        inner[2] = this.setting('course') || COURSES.unmap('Cotton')!
+        inner[2] = this.setting('course')
         inner[3] = SOIL_NORMAL
         inner[4] = this.setting('spin')
         inner[5] = this.setting('temp')

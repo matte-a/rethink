@@ -66,8 +66,17 @@ describe(MODEL_ID, () => {
         thinq.emit('data', COTTON_60)
         dev.setProperty('set_course', 'Wool')
         assert.deepEqual([props().set_temp, props().set_spin], ['None', 'None'])
+
+        // Sent without them, the washer skips the wash and goes straight to rinsing
         dev.setProperty('run_programme', '')
-        assert.deepEqual(sent(), ['F0261B030000010000000000030000000000'])
+        dev.setProperty('set_temp', '30 °C')
+        dev.setProperty('run_programme', '')
+        assert.deepEqual(sent(), [])
+        assert.equal(props().set_course, 'Wool', 'the choices are kept')
+
+        dev.setProperty('set_spin', '800 rpm')
+        dev.setProperty('run_programme', '')
+        assert.equal(sent().length, 1)
     })
 
     test('delayed end applies to the next programme only', () => {
