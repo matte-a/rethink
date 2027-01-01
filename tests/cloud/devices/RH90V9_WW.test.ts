@@ -1,8 +1,9 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import DUT from '@/cloud/devices/RH90V9_WW'
+import AABBDevice from '@/cloud/devices/aabb_device'
 import type { Metadata } from '@/cloud/thinq'
-import { MockHAConnection, MockThinq2Device, buf } from '@/tests/helpers/mocks'
+import { MockHAConnection, MockThinq2Device, buf, hex } from '@/tests/helpers/mocks'
 
 const DEVICE_ID = 'test-id'
 
@@ -86,5 +87,158 @@ describe('RH90V9_WW', () => {
 
         thinq.emit('data', POWER_OFF)
         assert.deepEqual([props().power, props().status, props().course], ['OFF', 'Off', 'None'])
+    })
+
+    function makeDevice() {
+        const ha = new MockHAConnection()
+        const thinq = new MockThinq2Device(DEVICE_ID, meta)
+        const dev = new DUT(ha.asConnection(), thinq, meta)
+        const props = () => ha.devices[DEVICE_ID].properties
+        const sent = () => thinq.outbox.map((frame) => hex(AABBDevice.unframe(frame)!))
+        return { ha, thinq, dev, props, sent }
+    }
+
+    test('cycle timing follows a start, a pause and power off', (t) => {
+        t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-01-01T10:00:00Z') })
+        const { thinq, props } = makeDevice()
+        const timing = () => [props().cycle_start_time, props().cycle_end_time, props().cycle_duration]
+
+        thinq.emit('data', START)
+        assert.deepEqual(timing(), ['2026-01-01T10:00:00.000Z', '2026-01-01T13:00:00.000Z', 0])
+        t.mock.timers.tick(10 * 60 * 1000)
+        thinq.emit('data', PAUSE)
+        assert.deepEqual(timing(), ['2026-01-01T10:00:00.000Z', '2026-01-01T13:10:00.000Z', 10])
+        thinq.emit('data', POWER_OFF)
+        assert.deepEqual(timing(), ['None', 'None', 'None'])
+    })
+
+    test('a running delayed end reads as Delayed', (t) => {
+        t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-01-01T10:00:00Z') })
+        const { thinq, props } = makeDevice()
+        // Quick Dry (0:30) run from HA with a delayed end of 3 h
+        thinq.emit(
+            'data',
+            buf(
+                'AA3C30EC00190100000000000000000000000000081B000000000000006B00001902001E001E090000030203000300011B000000010000006B00C8BB',
+            ),
+        )
+        assert.deepEqual(
+            [props().status, props().cycle_start_time, props().cycle_end_time],
+            ['Delayed', '2026-01-01T12:30:00.000Z', '2026-01-01T13:00:00.000Z'],
+        )
+    })
+
+    test('power on is preceded by selecting the stored downloaded course', (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] })
+        const { thinq, dev, sent } = makeDevice()
+        thinq.emit('data', POWER_OFF)
+        dev.setProperty('power', 'ON')
+        assert.deepEqual(sent(), ['F02501150001B400000000000000'.padEnd(28, '0') + '0C73' + '00'.repeat(9)])
+        t.mock.timers.tick(500)
+        assert.equal(sent()[1], 'F02A0100')
+    })
+
+    test('start runs what the dryer reported, and nothing when no course is known', () => {
+        const { thinq, dev, sent } = makeDevice()
+        dev.setProperty('start', '')
+        assert.deepEqual(sent(), [])
+        thinq.emit('data', COTTON_PLUS)
+        dev.setProperty('set_course', 'Duvet') // only for Run programme
+        dev.setProperty('start', '')
+        assert.deepEqual(sent(), ['F0261903010000000000000003000000'])
+    })
+
+    test('delayed end and anti crease apply to the next programme', () => {
+        const { dev, props, sent } = makeDevice()
+        dev.setProperty('set_course', 'Mixed Fabric')
+        dev.setProperty('anti_crease', 'ON')
+        dev.setProperty('set_delay_end', '3')
+        dev.setProperty('set_delay_end', '2') // the dryer takes 3 to 19 hours
+        assert.equal(props().set_delay_end, 3)
+        dev.setProperty('run_programme', '')
+        assert.deepEqual(sent(), ['F0260603030000000300000203000000'])
+        assert.equal(props().set_delay_end, 0)
+    })
+
+    test('unsupported choices are ignored', () => {
+        const { dev, sent } = makeDevice()
+        dev.setProperty('set_course', 'Unknown')
+        dev.setProperty('set_course', 'Baby Wear') // a downloaded course
+        dev.setProperty('run_programme', '')
+        assert.deepEqual(sent(), [])
+    })
+
+    // Captured after a remote power on: Standby, no course, Remote start set.
+    const REMOTE_POWER_ON = buf('AA2130EB00190100000000000000000000000000081B000000000000006B00DBBB')
+
+    test('after a remote power on, a chosen course can be run', () => {
+        const { thinq, dev, props, sent } = makeDevice()
+        const settings = () => [props().set_course, props().set_dry_level, props().set_eco_hybrid]
+        thinq.emit('data', REMOTE_POWER_ON)
+        assert.deepEqual([props().status, props().course, props().remote_start], ['Standby', 'None', 'ON'])
+        assert.deepEqual(settings(), ['None', 'None', 'None'])
+        dev.setProperty('run_programme', '')
+        assert.deepEqual(sent(), [], 'nothing to run yet')
+
+        dev.setProperty('set_course', 'Sports Wear')
+        assert.deepEqual(settings(), ['Sports Wear', 'Not selected', 'Eco'])
+        assert.deepEqual(sent(), [], 'choosing does not start anything')
+        dev.setProperty('run_programme', '')
+        // the dryer accepted exactly this command
+        assert.deepEqual(sent(), ['F0260800010000000000000003000000'])
+        assert.deepEqual(settings(), ['None', 'None', 'None'])
+    })
+
+    test('the choices are completed with the reported settings, or the defaults of another course', () => {
+        const { thinq, dev, props, sent } = makeDevice()
+        thinq.emit('data', COTTON_PLUS)
+        dev.setProperty('set_dry_level', 'Iron')
+        dev.setProperty('run_programme', '')
+        dev.setProperty('set_course', 'Mixed Fabric')
+        dev.setProperty('run_programme', '')
+        dev.setProperty('set_course', 'Duvet')
+        dev.setProperty('set_dry_level', 'Extra') // not offered by Duvet
+        assert.equal(props().set_dry_level, 'Not selected')
+        dev.setProperty('run_programme', '')
+        assert.deepEqual(sent(), [
+            'F0261901010000000000000003000000',
+            'F0260603030000000000000003000000',
+            'F0260400030000000000000003000000',
+        ])
+    })
+
+    test('start resumes a paused cycle instead of beginning it anew', () => {
+        const { thinq, dev, props, sent } = makeDevice()
+        // Quick Dry paused with 28 of 30 minutes left, then resumed by the packet below
+        thinq.emit(
+            'data',
+            buf(
+                'AA3C30EC001903001C001E090000030200000000081B600003020000006B00001903001C001E090000030200000000081B000003020000006B0005BB',
+            ),
+        )
+        assert.deepEqual([props().status, props().remaining_time], ['Paused', 28])
+        dev.setProperty('start', '')
+        assert.deepEqual(sent(), ['F0260900030000000000000001000000'])
+
+        thinq.emit(
+            'data',
+            buf(
+                'AA3C30EC001903001C001E090000030200000000081B000003020000006B00001902001C001E0900000302000000000019500003030000006B0063BB',
+            ),
+        )
+        assert.deepEqual([props().status, props().remaining_time], ['Drying', 28])
+        dev.setProperty('start', '')
+        assert.equal(sent()[1], 'F0260900030000000000000003000000')
+    })
+
+    test('polls until dropped', (t) => {
+        t.mock.timers.enable({ apis: ['setInterval'] })
+        const { dev, sent } = makeDevice()
+        dev.start()
+        t.mock.timers.tick(5 * 60 * 1000)
+        assert.equal(sent().length, 2)
+        dev.drop()
+        t.mock.timers.tick(5 * 60 * 1000)
+        assert.equal(sent().length, 2)
     })
 })
