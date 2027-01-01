@@ -12,7 +12,26 @@ import { COURSES, SPINS, TEMPERATURES } from './washer_common'
 const TEMPERATURE_OPTIONS = ['Cold', '20 °C', '30 °C', '40 °C', '60 °C', '95 °C']
 const SPIN_OPTIONS = ['No spin', '400 rpm', '800 rpm', '1000 rpm', '1200 rpm', '1400 rpm']
 
-const NOT_SELECTED = 0
+// The courses on the knob, with the settings each comes with. The washer runs Cotton in place of any other.
+// The options are record byte 16: 0x01 TurboWash, 0x10 medic rinse, 0x80 steam.
+const COURSE_DEFAULTS: Record<number, { spin: number; temp: number; options: number }> = {
+    0x01: { spin: 10, temp: 4, options: 0 }, // Cotton
+    0x04: { spin: 10, temp: 4, options: 0 }, // Eco 40-60
+    0x32: { spin: 9, temp: 4, options: 0x01 }, // TurboWash 59
+    0x07: { spin: 7, temp: 4, options: 0 }, // Mix
+    0x02: { spin: 10, temp: 4, options: 0 }, // Ease Care
+    0x2d: { spin: 10, temp: 6, options: 0x80 }, // Allergy Care
+    0x2c: { spin: 7, temp: 6, options: 0x90 }, // Baby Steam Care
+    0x0e: { spin: 10, temp: 0, options: 0 }, // Rinse + Spin
+    0x12: { spin: 1, temp: 6, options: 0 }, // Drum Clean
+    0x05: { spin: 7, temp: 1, options: 0 }, // Duvet
+    0x0c: { spin: 2, temp: 2, options: 0x01 }, // Quick 14
+    0x08: { spin: 5, temp: 4, options: 0 }, // Sports Wear
+    0x1b: { spin: 5, temp: 3, options: 0 }, // Wool
+    0x20: { spin: 5, temp: 2, options: 0 }, // Delicate
+}
+const COURSE_OPTIONS = Object.keys(COURSE_DEFAULTS).map((code) => COURSES.map(Number(code))!)
+
 const SOIL_NORMAL = 3
 const RINSE_NORMAL = 1
 
@@ -44,7 +63,7 @@ function programmePacket(verb: number, programme: Programme, delayEnd = 0): Buff
 type Setting = 'course' | 'temp' | 'spin'
 
 const SETTINGS: Record<Setting, { table: Enum<string>; options: string[] }> = {
-    course: { table: COURSES, options: COURSES.options },
+    course: { table: COURSES, options: COURSE_OPTIONS },
     temp: { table: TEMPERATURES, options: TEMPERATURE_OPTIONS },
     spin: { table: SPINS, options: SPIN_OPTIONS },
 }
@@ -52,7 +71,7 @@ const SETTINGS: Record<Setting, { table: Enum<string>; options: string[] }> = {
 export default class Device extends Base {
     // F026 configures and starts in one go, so choices are held here until Run programme is pressed.
     private pending = new Map<Setting, number>()
-    private reported: Record<Setting, number> = { course: 0, temp: 0, spin: 0 }
+    private reported = { course: 0, temp: 0, spin: 0, options: 0 }
     private delayEnd = 0
     // The programme of the cycle in progress, needed to resume it
     private running: Programme | undefined
@@ -126,7 +145,7 @@ export default class Device extends Base {
 
     processStatus(buf: Buffer) {
         super.processStatus(buf)
-        this.reported = { course: buf[7], spin: buf[10], temp: buf[11] }
+        this.reported = { course: buf[7], spin: buf[10], temp: buf[11], options: buf[16] }
         this.publishSettings()
 
         this.paused = buf[2] === STATUS_PAUSED
@@ -156,7 +175,11 @@ export default class Device extends Base {
                 this.log('ignoring unsupported value', prop, mqttValue)
                 return
             }
+            // Another course starts from its own defaults, as when turning the knob: never Wool at Cotton's 60 °C
+            if (name === 'course') this.pending.clear()
             this.pending.set(name, code)
+            // HA shows the choice it made: drop the cache so that one the course does not offer is corrected
+            this.publishCache.delete(prop)
             this.publishSettings()
             return
         }
@@ -171,13 +194,12 @@ export default class Device extends Base {
         }
 
         if (prop === 'run_programme') {
-            // The washer does not fill in the course's defaults: without a temperature and a spin it only rinses
-            const missing = (Object.keys(SETTINGS) as Setting[]).filter((name) => this.setting(name) === NOT_SELECTED)
-            if (missing.length) {
-                this.log('run_programme ignored, not selected:', ...missing)
+            const programme = this.programme()
+            if (!programme) {
+                this.log('run_programme ignored, no course chosen')
                 return
             }
-            this.send(this.programmeCommand())
+            this.send(programmePacket(VERB_START, programme, this.delayEnd))
             this.pending.clear() // the appliance is the authority again
             this.delayEnd = 0
             this.publishSettings()
@@ -198,35 +220,35 @@ export default class Device extends Base {
         super.setProperty(prop, mqttValue)
     }
 
-    /** The chosen code, otherwise what the appliance reports, as long as that belongs to the same course. */
-    private setting(name: Setting): number {
-        const chosen = this.pending.get(name)
-        if (chosen !== undefined) return chosen
-
-        // Never carry e.g. Cotton's 60 °C over to a newly chosen Wool.
+    /**
+     * What Run programme would start: the choices made in HA, completed with what the washer reports or the
+     * course's defaults. The washer does not fill those in: without a temperature and a spin it only rinses.
+     */
+    private programme(): Programme | undefined {
         const course = this.pending.get('course') ?? this.reported.course
-        return course === this.reported.course ? this.reported[name] : NOT_SELECTED
+        const defaults = COURSE_DEFAULTS[course]
+        if (!defaults) return
+        // The settings read 0 once their phase is over
+        const reported = course === this.reported.course && this.reported.spin ? this.reported : defaults
+        return {
+            course,
+            soil: SOIL_NORMAL,
+            spin: this.pending.get('spin') ?? reported.spin,
+            // Rinse + Spin has no temperature
+            temp: defaults.temp && (this.pending.get('temp') ?? (reported.temp || defaults.temp)),
+            rinse: RINSE_NORMAL,
+            options: reported.options,
+        }
     }
 
     private publishSettings() {
+        const programme = this.programme()
         for (const name of Object.keys(SETTINGS) as Setting[]) {
             const { table, options } = SETTINGS[name]
-            const label = table.map(this.setting(name))
+            const label = programme && table.map(programme[name])
             // HA rejects a state which isn't among the options
             this.publishProperty(`set_${name}`, label !== undefined && options.includes(label) ? label : undefined)
         }
         this.publishProperty('set_delay_end', this.delayEnd)
-    }
-
-    private programmeCommand(): Buffer {
-        const programme = {
-            course: this.setting('course'),
-            soil: SOIL_NORMAL,
-            spin: this.setting('spin'),
-            temp: this.setting('temp'),
-            rinse: RINSE_NORMAL,
-            options: 0,
-        }
-        return programmePacket(VERB_START, programme, this.delayEnd)
     }
 }

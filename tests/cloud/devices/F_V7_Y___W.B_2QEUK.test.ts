@@ -9,17 +9,56 @@ const DEVICE_ID = 'test-id'
 const MODEL_ID = 'F_V7_Y___W.B_2QEUK'
 const META: Metadata = { modelId: MODEL_ID, modelName: MODEL_ID, swVersion: '0.0.0' }
 
-// Captured from the sibling F_V8_Y___W.B_2QEUK: Cotton, 60 °C, 1000 rpm, TurboWash.
-const COTTON_60 = buf(
-    'aa5420ec002501041104110100030b06010000008000010003000001006400000400000000000000000000002501031d031d010003070601000000010001000300000100640000040000000000000000000016bb',
-)
-
-// Synthetic: the current record of COTTON_60 with a different status byte, as a single-record 0xEB frame.
-function single(status: number) {
-    const record = Buffer.from(AABBDevice.unframe(COTTON_60)!.subarray(2 + 39))
-    record[2] = status
-    return AABBDevice.frame(Buffer.concat([Buffer.from([0x20, 0xeb]), record]))
+// Captured while turning the knob, one frame per course.
+const KNOB = {
+    Cotton: buf(
+        'AA5420EC002501002D002D200003050201000000000000000100001F006400000300000000000000000000002501033B033B0100030A0401000000000001000300001F00640000040000000000000000000029BB',
+    ),
+    'Eco 40-60': buf(
+        'AA5420EC002501033B033B0100030A0401000000000001000300001F006400000400000000000000000000002501032203220400030A0401000000000000000300001F0064000002000000000000000000000DBB',
+    ),
+    'TurboWash 59': buf(
+        'AA5420EC002501032203220400030A0401000000000000000300001F006400000200000000000000000000002501003B003B320003090401000000010000000200001F0064000001000000000000000000002BBB',
+    ),
+    Mix: buf(
+        'AA5420EC002501003B003B320003090401000000010000000200001F00640000010000000000000000000000250101150115070003070401000000000001000200001F00640000030000000000000000000034BB',
+    ),
+    'Ease Care': buf(
+        'AA5420EC00250101150115070003070401000000000001000200001F006400000300000000000000000000002501023B023B0200030A0401000000000001000300001F0064000003000000000000000000006CBB',
+    ),
+    'Allergy Care': buf(
+        'AA5420EC002501023B023B0200030A0401000000000001000300001F006400000300000000000000000000002501023002302D00030A0601000000800000000400001F0064000005000000000000000000004ABB',
+    ),
+    'Baby Steam Care': buf(
+        'AA5420EC002501023002302D00030A0601000000800000000400001F006400000500000000000000000000002501023B023B2C0003070601000000900000000400001F00640000040000000000000000C000CCBB',
+    ),
+    'Rinse + Spin': buf(
+        'AA5420EC002501023B023B2C0003070601000000900000000400001F006400000400000000000000000000002501001300130E00030A0001000000000000000100641F00640000010000000000000000000006BB',
+    ),
+    'Drum Clean': buf(
+        'AA5420EC002501001300130E00030A0001000000000000000100641F006400000100000000000000000000002501010C010C120003010601000000000000000300001F00640000020000000000000000000015BB',
+    ),
+    Duvet: buf(
+        'AA5420EC002501010C010C120003010601000000000000000300001F00640000020000000000000000000000250101210121050003070101000000000000000100001F006400000300000000000000000000A4BB',
+    ),
+    'Quick 14': buf(
+        'AA5420EC00250101210121050003070101000000000000000100001F006400000300000000000000000000002501000E000E0C0003020201000000010000000000001F006400000100000000000000000000B2BB',
+    ),
+    'Sports Wear': buf(
+        'AA5420EC002501000E000E0C0003020201000000010000000000001F00640000010000000000000000000000250100340034080003050401000000000000000200001F0064000002000000000000000000005ABB',
+    ),
+    Wool: buf(
+        'AA5420EC00250100340034080003050401000000000000000200001F006400000200000000000000000000002501002400241B0003050301000000000000000100001F00640000030000000000000000000005BB',
+    ),
+    Delicate: buf(
+        'AA5420EC002501002400241B0003050301000000000000000100001F006400000300000000000000000000002501002D002D200003050201000000000000000100001F0064000003000000000000000000000DBB',
+    ),
 }
+
+// A programme run from HA with a delayed end of 6 h: the washer weighs the laundry first, then waits.
+const DELAYED = buf(
+    'AA5420EC00250401310131010003020101000600004021000101001F00640000000000000000000000000000250300380038010003020101000600004021000104001F0064000000000000000000000000004FBB',
+)
 
 function makeDevice() {
     const ha = new MockHAConnection()
@@ -31,19 +70,27 @@ function makeDevice() {
 }
 
 describe(MODEL_ID, () => {
-    test('decodes both frame types, and the selects follow the appliance', () => {
-        for (const frame of [COTTON_60, single(1)]) {
-            const { thinq, props } = makeDevice()
-            thinq.emit('data', frame)
-            assert.deepEqual([props().course, props().temp, props().spin], ['Cotton', '60 °C', '1000 rpm'])
-            assert.deepEqual([props().set_course, props().set_temp, props().set_spin], ['Cotton', '60 °C', '1000 rpm'])
+    test('a course chosen in HA comes with the same settings as on the knob', () => {
+        for (const [course, frame] of Object.entries(KNOB)) {
+            const settings = (dev: ReturnType<typeof makeDevice>) => {
+                dev.dev.setProperty('run_programme', '')
+                return dev.sent()
+            }
+            const panel = makeDevice()
+            panel.thinq.emit('data', frame)
+            const { set_course, set_temp, set_spin } = panel.props()
+            assert.equal(set_course, course)
+
+            const chosen = makeDevice()
+            chosen.dev.setProperty('set_course', course)
+            assert.deepEqual([chosen.props().set_temp, chosen.props().set_spin], [set_temp, set_spin])
+            assert.deepEqual(settings(chosen), settings(panel))
         }
     })
 
     test('the choices are held until Run programme, then released', () => {
         const { dev, props, sent } = makeDevice()
         dev.setProperty('set_course', 'Mix')
-        dev.setProperty('set_temp', '40 °C')
         dev.setProperty('set_spin', '1200 rpm')
         assert.deepEqual([props().set_course, props().set_temp, props().set_spin], ['Mix', '40 °C', '1200 rpm'])
         assert.deepEqual(sent(), [], 'choosing does not start anything')
@@ -51,38 +98,25 @@ describe(MODEL_ID, () => {
         dev.setProperty('run_programme', '')
         assert.deepEqual(sent(), ['F02607030904010000000000030000000000'])
         assert.equal(props().set_course, 'None')
+        dev.setProperty('run_programme', '')
+        assert.equal(sent().length, 1, 'nothing left to run')
     })
 
     test('an unchosen setting comes from the appliance while the course is the same', () => {
-        const { thinq, dev, sent } = makeDevice()
-        thinq.emit('data', COTTON_60)
-        dev.setProperty('set_temp', '30 °C')
-        dev.setProperty('run_programme', '')
-        assert.deepEqual(sent(), ['F02601030703010000000000030000000000'])
-    })
-
-    test('a newly chosen course does not inherit the temperature and spin of the previous one', () => {
         const { thinq, dev, props, sent } = makeDevice()
-        thinq.emit('data', COTTON_60)
-        dev.setProperty('set_course', 'Wool')
-        assert.deepEqual([props().set_temp, props().set_spin], ['None', 'None'])
-
-        // Sent without them, the washer skips the wash and goes straight to rinsing
-        dev.setProperty('run_programme', '')
-        dev.setProperty('set_temp', '30 °C')
-        dev.setProperty('run_programme', '')
-        assert.deepEqual(sent(), [])
-        assert.equal(props().set_course, 'Wool', 'the choices are kept')
-
+        thinq.emit('data', KNOB['Allergy Care'])
         dev.setProperty('set_spin', '800 rpm')
         dev.setProperty('run_programme', '')
-        assert.equal(sent().length, 1)
+        assert.deepEqual(sent(), ['F0262D030506010000000080030000000000']) // 0x80: with steam
+
+        dev.setProperty('set_temp', '95 °C')
+        dev.setProperty('set_course', 'Wool')
+        assert.deepEqual([props().set_temp, props().set_spin], ['30 °C', '800 rpm'])
     })
 
     test('delayed end applies to the next programme only', () => {
         const { dev, props, sent } = makeDevice()
         dev.setProperty('set_course', 'Mix')
-        dev.setProperty('set_temp', '40 °C')
         dev.setProperty('set_spin', '1200 rpm')
         dev.setProperty('set_delay_end', '3')
         dev.setProperty('set_delay_end', '2') // 3 to 19 hours
@@ -90,6 +124,12 @@ describe(MODEL_ID, () => {
         dev.setProperty('run_programme', '')
         assert.deepEqual(sent(), ['F02607030904010003000000030000000000'])
         assert.equal(props().set_delay_end, 0)
+    })
+
+    test('a running delayed end reads as Delayed', () => {
+        const { thinq, props } = makeDevice()
+        thinq.emit('data', DELAYED)
+        assert.deepEqual([props().status, props().reserve_time, props().remaining_time], ['Delayed', 6, 56])
     })
 
     test('start leaves the choices alone and runs what the panel says', () => {
@@ -148,8 +188,10 @@ describe(MODEL_ID, () => {
     })
 
     test('unsupported values are ignored', () => {
-        const { dev, props } = makeDevice()
+        const { thinq, dev, props } = makeDevice()
+        thinq.emit('data', KNOB.Cotton)
         dev.setProperty('set_spin', '1600 rpm')
-        assert.equal(props().set_spin, undefined)
+        dev.setProperty('set_course', 'Saving Time') // not on the knob: the washer ran Cotton instead
+        assert.deepEqual([props().set_course, props().set_spin], ['Cotton', '1400 rpm'])
     })
 })
